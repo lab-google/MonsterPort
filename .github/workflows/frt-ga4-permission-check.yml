@@ -1,0 +1,71 @@
+name: FRT GA4 permission probe (read / no-op)
+on:
+  push:
+    branches: [frt-ga4-permission-check-20261224]
+    paths: [".github/workflows/frt-ga4-permission-check.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Install Google auth client
+        run: python -m pip install --quiet google-auth requests
+      - name: Test existing service account against FRT only
+        env:
+          EXISTING_GSC_JSON: ${{ secrets.GOOGLE_SEARCH_CONSOLE_JSON }}
+        run: |
+          python - <<'PY'
+          import json, os, sys
+          from google.oauth2 import service_account
+          from google.auth.transport.requests import AuthorizedSession
+          raw = os.environ.get("EXISTING_GSC_JSON", "")
+          if not raw:
+              print("SECRET_PRESENT=false")
+              sys.exit(2)
+          print("SECRET_PRESENT=true")
+          try:
+              info=json.loads(raw)
+              assert info["client_email"]=="monsterport-seo@strange-analog-219407.iam.gserviceaccount.com"
+              creds=service_account.Credentials.from_service_account_info(info,scopes=["https://www.googleapis.com/auth/analytics.readonly","https://www.googleapis.com/auth/analytics.edit"])
+              session=AuthorizedSession(creds)
+              base="https://analyticsadmin.googleapis.com/v1beta/"
+              token=None
+              props=[]
+              while True:
+                  r=session.get(base+"accountSummaries",params={"pageSize":200,**({"pageToken":token} if token else {})},timeout=20)
+                  print("ADMIN_LIST_HTTP="+str(r.status_code))
+                  if not r.ok: sys.exit(3)
+                  body=r.json()
+                  for account in body.get("accountSummaries",[]):
+                      props.extend(x["property"] for x in account.get("propertySummaries",[]) if x.get("property"))
+                  token=body.get("nextPageToken")
+                  if not token: break
+              target=None
+              for prop in props:
+                  streams=session.get(base+prop+"/dataStreams",timeout=15)
+                  if not streams.ok: continue
+                  for stream in streams.json().get("dataStreams",[]):
+                      if stream.get("webStreamData",{}).get("measurementId")=="G-VE6GV2970Z":
+                          target=prop
+                          break
+                  if target: break
+              print("FRT_PROPERTY_ACCESS="+str(bool(target)).lower())
+              if not target: sys.exit(4)
+              print("FRT_PROPERTY_ID="+target.split("/")[-1])
+              p=session.get(base+target,timeout=15)
+              print("ADMIN_GET_HTTP="+str(p.status_code))
+              if not p.ok: sys.exit(5)
+              prop=p.json()
+              # No-op write test: preserve the exact display name of the matched property.
+              patch=session.patch(base+target,params={"updateMask":"displayName"},json={"name":target,"displayName":prop["displayName"]},timeout=15)
+              print("ADMIN_NOOP_EDIT_HTTP="+str(patch.status_code))
+              data=session.post("https://analyticsdata.googleapis.com/v1beta/"+target+":runReport",json={"dateRanges":[{"startDate":"7daysAgo","endDate":"today"}],"metrics":[{"name":"activeUsers"}],"limit":"1"},timeout=20)
+              print("DATA_API_HTTP="+str(data.status_code))
+              sys.exit(0 if patch.ok and data.ok else 6)
+          except Exception as exc:
+              print("AUTH_OR_PROBE_EXCEPTION="+type(exc).__name__)
+              sys.exit(7)
+          PY
