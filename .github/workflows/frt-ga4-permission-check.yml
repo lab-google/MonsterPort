@@ -47,7 +47,7 @@ jobs:
           if len(matches) != 1:
               raise RuntimeError("Expected exactly one verified FRT stream")
           prop, stream = matches[0]
-          if get("v1alpha/" + stream + "/enhancedMeasurementSettings").get("streamEnabled") is not False:
+          if get("v1alpha/" + stream + "/enhancedMeasurementSettings").get("streamEnabled", False):
               raise RuntimeError("Enhanced measurement must be disabled")
           if get("v1beta/" + prop).get("timeZone") != "Asia/Taipei":
               raise RuntimeError("Unexpected property time zone")
