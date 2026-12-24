@@ -1,109 +1,78 @@
-name: FRT GA4 configuration (verified existing identity)
-on:
-  push:
-    branches: [frt-ga4-permission-check-20261224]
-    paths: ['.github/workflows/frt-ga4-permission-check.yml']
-  workflow_dispatch:
+name: FRT GA4 realtime acceptance
+on: workflow_dispatch
 permissions:
   contents: read
 jobs:
-  configure:
+  verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
-      - name: Install authentication library
-        run: python -m pip install --quiet google-auth requests
-      - name: Configure only the verified discount stream
-        env:
-          EXISTING_GSC_JSON: ${{ secrets.GOOGLE_SEARCH_CONSOLE_JSON }}
+      - run: pip install --quiet google-auth requests
+      - env:
+          GA_SERVICE_ACCOUNT: ${{ secrets.GOOGLE_SEARCH_CONSOLE_JSON }}
         run: |
           python - <<'PY'
-          import json, os, sys
+          import json, os, time
           from google.oauth2 import service_account
           from google.auth.transport.requests import AuthorizedSession
-          from urllib.parse import urlparse
-          def note(message):
-              print('::notice::'+message,flush=True)
-              with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
-                  f.write(message+'\n')
-          def fatal(message):
-              print('::error::'+message,flush=True)
-              sys.exit(1)
-          raw=os.environ.get('EXISTING_GSC_JSON','')
-          if not raw: fatal('Missing existing service account secret GOOGLE_SEARCH_CONSOLE_JSON')
-          try:
-              info=json.loads(raw)
-              assert info['client_email']=='monsterport-seo@strange-analog-219407.iam.gserviceaccount.com'
-              credentials=service_account.Credentials.from_service_account_info(info,scopes=['https://www.googleapis.com/auth/analytics.readonly','https://www.googleapis.com/auth/analytics.edit'])
-              s=AuthorizedSession(credentials)
-              root='https://analyticsadmin.googleapis.com/'
-              def api(method,path,label,**kw):
-                  r=s.request(method,root+path,timeout=30,**kw)
-                  note(label+' HTTP '+str(r.status_code))
-                  if not r.ok:
-                      try:
-                          reason=r.json().get('error',{}).get('status','UNKNOWN')
-                      except Exception: reason='UNKNOWN'
-                      fatal(label+' failed: '+str(reason))
-                  return r.json() if r.content else {}
-              def rows(path,key,label):
-                  out=[]; token=None
-                  while True:
-                      params={'pageToken':token} if token else {}
-                      d=api('GET',path,label,params=params)
-                      out+=d.get(key,[])
-                      token=d.get('nextPageToken')
-                      if not token:return out
-              accounts=rows('v1beta/accountSummaries','accountSummaries','Admin account access')
-              props=[p['property'] for a in accounts for p in a.get('propertySummaries',[]) if p.get('property')]
-              note('Visible property count: '+str(len(props)))
-              match=[]
-              for p in props:
-                  streams=rows('v1beta/'+p+'/dataStreams','dataStreams','Read data streams')
-                  for stream in streams:
-                      data=stream.get('webStreamData',{})
-                      if data.get('measurementId')=='G-VE6GV2970Z' and urlparse(data.get('defaultUri','')).hostname=='discount.monsterport.com':
-                          match.append((p,stream,len(streams)))
-              if len(match)!=1:fatal('FRT stream identity not uniquely verified')
-              prop,stream,stream_count=match[0]
-              detail=api('GET','v1beta/'+prop,'Verify property')
-              note('FRT stream matched; property timezone: '+str(detail.get('timeZone','unknown'))+'; streams: '+str(stream_count))
-              if detail.get('timeZone')!='Asia/Taipei':
-                  fatal('Property timezone is not Asia/Taipei; do not change a shared property implicitly')
-              # Disable potentially duplicate or sensitive enhanced measurement on this stream alone.
-              settings=stream['name']+'/enhancedMeasurementSettings'
-              enhanced=api('GET','v1alpha/'+settings,'Read enhanced measurement')
-              if enhanced.get('streamEnabled',False):
-                  api('PATCH','v1alpha/'+settings,'Disable enhanced measurement',params={'updateMask':'stream_enabled'},json={'streamEnabled':False})
-              verify=api('GET','v1alpha/'+settings,'Verify enhanced measurement')
-              if verify.get('streamEnabled',False):fatal('Enhanced measurement not disabled')
-              defs={'product':'MONSTERPORT product','panel':'FRT panel','method':'Location method','status':'Result status','error_reason':'Safe error code','destination_type':'Outbound type','action_name':'Action category','source_category':'Source category'}
-              dims={x.get('parameterName'):x for x in rows('v1beta/'+prop+'/customDimensions','customDimensions','List custom dimensions')}
-              for name,label in defs.items():
-                  if name in dims:
-                      if dims[name].get('scope')!='EVENT':fatal('Existing dimension uses different scope: '+name)
-                  else:
-                      api('POST','v1beta/'+prop+'/customDimensions','Create dimension '+name,json={'parameterName':name,'displayName':label,'scope':'EVENT','description':'MONSTERPORT low-cardinality analytics'})
-              keys={x.get('eventName'):x for x in rows('v1beta/'+prop+'/keyEvents','keyEvents','List key events')}
-              for name in ['value_reached','outbound_clicked']:
-                  if name not in keys:api('POST','v1beta/'+prop+'/keyEvents','Create key event '+name,json={'eventName':name,'countingMethod':'ONCE_PER_SESSION'})
-              dims={x.get('parameterName'):x for x in rows('v1beta/'+prop+'/customDimensions','customDimensions','Verify custom dimensions')}
-              keys={x.get('eventName'):x for x in rows('v1beta/'+prop+'/keyEvents','keyEvents','Verify key events')}
-              if not set(defs)<=set(dims) or not {'value_reached','outbound_clicked'}<=set(keys):fatal('Missing expected definitions after setup')
-              retention=api('GET','v1alpha/'+prop+'/dataRetentionSettings','Read retention')
-              note('GA4 retention: '+str(retention.get('eventDataRetention','unknown')))
-              r=s.post('https://analyticsdata.googleapis.com/v1beta/'+prop+':runReport',json={'dateRanges':[{'startDate':'7daysAgo','endDate':'today'}],'metrics':[{'name':'activeUsers'}],'limit':'1'},timeout=25)
-              note('Data API report HTTP '+str(r.status_code))
-              if not r.ok:fatal('Data API report failed')
-              report_defs=json.loads("{\"api\":\"https://analyticsdata.googleapis.com/v1beta/properties/{property_id}:runReport\",\"notes\":\"Use verified FRT stream hostname and Asia/Taipei property timezone. Each request is a separate report; data availability, thresholding and registration latency apply.\",\"filter\":{\"filter\":{\"fieldName\":\"hostName\",\"stringFilter\":{\"matchType\":\"EXACT\",\"value\":\"discount.monsterport.com\"}}},\"reports\":[{\"name\":\"流量大盤\",\"dateRanges\":[{\"startDate\":\"30daysAgo\",\"endDate\":\"today\"}],\"dimensions\":[{\"name\":\"date\"}],\"metrics\":[{\"name\":\"activeUsers\"},{\"name\":\"newUsers\"},{\"name\":\"sessions\"},{\"name\":\"averageSessionDuration\"},{\"name\":\"engagementRate\"}]},{\"name\":\"來源媒介與 SEO\",\"dateRanges\":[{\"startDate\":\"30daysAgo\",\"endDate\":\"today\"}],\"dimensions\":[{\"name\":\"sessionSourceMedium\"},{\"name\":\"sessionDefaultChannelGroup\"}],\"metrics\":[{\"name\":\"sessions\"},{\"name\":\"activeUsers\"},{\"name\":\"engagedSessions\"}]},{\"name\":\"裝置與瀏覽器\",\"dateRanges\":[{\"startDate\":\"30daysAgo\",\"endDate\":\"today\"}],\"dimensions\":[{\"name\":\"deviceCategory\"},{\"name\":\"browser\"}],\"metrics\":[{\"name\":\"activeUsers\"},{\"name\":\"sessions\"}]},{\"name\":\"區域及時段\",\"dateRanges\":[{\"startDate\":\"30daysAgo\",\"endDate\":\"today\"}],\"dimensions\":[{\"name\":\"region\"},{\"name\":\"hour\"}],\"metrics\":[{\"name\":\"activeUsers\"},{\"name\":\"sessions\"}]},{\"name\":\"核心轉換\",\"dateRanges\":[{\"startDate\":\"30daysAgo\",\"endDate\":\"today\"}],\"dimensions\":[{\"name\":\"eventName\"}],\"metrics\":[{\"name\":\"eventCount\"},{\"name\":\"keyEvents\"}]},{\"name\":\"7 日活躍\",\"dateRanges\":[{\"startDate\":\"7daysAgo\",\"endDate\":\"today\"}],\"metrics\":[{\"name\":\"activeUsers\"}]},{\"name\":\"30 日活躍\",\"dateRanges\":[{\"startDate\":\"29daysAgo\",\"endDate\":\"today\"}],\"metrics\":[{\"name\":\"activeUsers\"}]}]}")
-              for item in report_defs['reports']:
-                  name=item.pop('name')
-                  item['dimensionFilter']=report_defs['filter']
-                  response=s.post('https://analyticsdata.googleapis.com/v1beta/'+prop+':runReport',json=item,timeout=30)
-                  note('Report schema '+name+' HTTP '+str(response.status_code))
-                  if not response.ok:fatal('GA4 report incompatible: '+name)
-              note('All seven GA4 report requests succeeded; no report data logged.')
-              note('GA4 configuration verified: 8 event dimensions, 2 key events, enhanced measurement disabled, Data API available.')
-          except Exception as e:
-              fatal('Configuration error: '+type(e).__name__)
+
+          credentials = service_account.Credentials.from_service_account_info(
+              json.loads(os.environ["GA_SERVICE_ACCOUNT"]),
+              scopes=["https://www.googleapis.com/auth/analytics.readonly"],
+          )
+          api = AuthorizedSession(credentials)
+          admin = "https://analyticsadmin.googleapis.com/"
+
+          def get(path, params=None):
+              response = api.get(admin + path, params=params, timeout=25)
+              response.raise_for_status()
+              return response.json()
+
+          def rows(path, key):
+              token = None
+              while True:
+                  result = get(path, {"pageToken": token} if token else None)
+                  yield from result.get(key, [])
+                  token = result.get("nextPageToken")
+                  if not token:
+                      return
+
+          matches = []
+          for account in rows("v1beta/accountSummaries", "accountSummaries"):
+              for prop in account.get("propertySummaries", []):
+                  for stream in rows("v1beta/" + prop["property"] + "/dataStreams", "dataStreams"):
+                      web = stream.get("webStreamData", {})
+                      if web.get("measurementId") == "G-VE6GV2970Z" and web.get("defaultUri", "").rstrip("/") == "https://discount.monsterport.com":
+                          matches.append((prop["property"], stream["name"]))
+          if len(matches) != 1:
+              raise RuntimeError("Expected exactly one verified FRT stream")
+          prop, stream = matches[0]
+          if get("v1alpha/" + stream + "/enhancedMeasurementSettings").get("streamEnabled") is not False:
+              raise RuntimeError("Enhanced measurement must be disabled")
+          if get("v1beta/" + prop).get("timeZone") != "Asia/Taipei":
+              raise RuntimeError("Unexpected property time zone")
+
+          names = ["page_view", "value_reached", "outbound_clicked"]
+          query = {
+              "dimensions": [{"name": "eventName"}],
+              "metrics": [{"name": "eventCount"}],
+              "dimensionFilter": {"andGroup": {"expressions": [
+                  {"filter": {"fieldName": "streamId", "stringFilter": {"matchType": "EXACT", "value": stream.split("/")[-1]}}},
+                  {"filter": {"fieldName": "eventName", "inListFilter": {"values": names}}},
+              ]}},
+          }
+          url = "https://analyticsdata.googleapis.com/v1beta/" + prop + ":runRealtimeReport"
+          for attempt in range(25):
+              response = api.post(url, json=query, timeout=25)
+              if not response.ok:
+                  print("Realtime report HTTP", response.status_code, response.json().get("error", {}).get("message"), flush=True)
+                  response.raise_for_status()
+              counts = {row["dimensionValues"][0]["value"]: int(row["metricValues"][0]["value"]) for row in response.json().get("rows", [])}
+              print("FRT Realtime aggregate:", counts, flush=True)
+              if counts.get("page_view", 0) > 0:
+                  break
+              if attempt < 24:
+                  time.sleep(20)
+          else:
+              raise RuntimeError("No FRT page views reached Realtime during the observation window")
           PY
