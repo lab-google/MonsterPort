@@ -41,12 +41,17 @@ jobs:
                   body=r.json()
                   for account in body.get("accountSummaries",[]):
                       props.extend(x["property"] for x in account.get("propertySummaries",[]) if x.get("property"))
+                      print("VISIBLE_PROPERTY_SUMMARIES="+json.dumps([{"property":x.get("property"),"name":x.get("displayName")} for x in account.get("propertySummaries",[])],ensure_ascii=False))
                   token=body.get("nextPageToken")
                   if not token: break
+              print("VISIBLE_PROPERTY_COUNT="+str(len(props)))
               target=None
               for prop in props:
                   streams=session.get(base+prop+"/dataStreams",timeout=15)
-                  if not streams.ok: continue
+                  if not streams.ok:
+                      print("STREAM_LIST_HTTP="+str(streams.status_code))
+                      continue
+                  print("VISIBLE_WEB_STREAMS="+json.dumps([{"property":prop,"name":x.get("displayName"),"url":x.get("webStreamData",{}).get("defaultUri"),"measurement_id":x.get("webStreamData",{}).get("measurementId")} for x in streams.json().get("dataStreams",[]) if x.get("webStreamData")],ensure_ascii=False))
                   for stream in streams.json().get("dataStreams",[]):
                       if stream.get("webStreamData",{}).get("measurementId")=="G-VE6GV2970Z":
                           target=prop
